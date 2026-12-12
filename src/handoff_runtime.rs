@@ -34,6 +34,8 @@ pub(crate) struct HandoffRuntimeState {
     /// Absent when the source server predates host claims or the pane has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_agent: Option<HandoffHostAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<HandoffProgramStatus>,
 }
 
 /// A pane's host claim (`pane.host_agent`), carried so the agent keeps its
@@ -86,6 +88,15 @@ impl HandoffHostAgent {
             seq: self.seq,
         })
     }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct HandoffProgramStatus {
+    pub state: crate::detect::AgentState,
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_agent_label: Option<String>,
 }
 
 #[cfg(unix)]
