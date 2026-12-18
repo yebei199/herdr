@@ -370,12 +370,14 @@ fn foreground_job_for_group(child_pid: u32, process_group_id: u32) -> Option<For
 
 fn foreground_job_from_members(
     process_group_id: u32,
-    members: Vec<ProcGroupMember>,
+    members: impl IntoIterator<Item = ProcGroupMember>,
     running_inside_wsl: bool,
     mut read_argv: impl FnMut(u32) -> Option<Vec<String>>,
 ) -> Option<ForegroundJob> {
     let processes = members
         .into_iter()
+        // An unreaped child still shares the shell's group but cannot keep it busy.
+        .filter(|member| process_is_alive(member.state))
         .map(|member| {
             // Reading procfs cmdline enters access_remote_vm. On WSL, that read can
             // block indefinitely while a multithreaded process is exiting. A state
@@ -464,7 +466,7 @@ fn foreground_process_group_members(
         process_group_id,
         process_task_ids,
         process_task_children,
-        live_process_group_member,
+        process_group_member,
     )
 }
 
@@ -473,14 +475,14 @@ fn foreground_process_group_members_with(
     process_group_id: u32,
     task_ids: impl FnMut(u32, &mut ForegroundScanBudget) -> Vec<u32>,
     task_children: impl FnMut(u32, u32, &mut ForegroundScanBudget) -> Vec<u32>,
-    mut live_member: impl FnMut(u32, u32) -> Option<ProcGroupMember>,
+    mut group_member: impl FnMut(u32, u32) -> Option<ProcGroupMember>,
 ) -> Option<Vec<ProcGroupMember>> {
     // The leader is passed first; `process_tree_pids` advances both roots round-robin
     // so a truncated scan cannot let the pane shell's unrelated descendants starve
     // the foreground group, or vice versa.
     let mut members = process_tree_pids([process_group_id, child_pid], task_ids, task_children)
         .into_iter()
-        .filter_map(|pid| live_member(process_group_id, pid))
+        .filter_map(|pid| group_member(process_group_id, pid))
         .collect::<Vec<_>>();
     members.sort_unstable_by_key(|member| member.pid);
     (!members.is_empty()).then_some(members)
@@ -625,30 +627,19 @@ fn numeric_file_name(entry: &std::fs::DirEntry) -> Option<u32> {
     value.parse().ok()
 }
 
-fn live_process_group_member(process_group_id: u32, pid: u32) -> Option<ProcGroupMember> {
+fn process_group_member(process_group_id: u32, pid: u32) -> Option<ProcGroupMember> {
     let (pgrp, comm, state) = process_pgrp_comm_and_state(pid)?;
     (pgrp > 0 && pgrp as u32 == process_group_id).then_some(ProcGroupMember { pid, comm, state })
 }
 
 pub fn foreground_group_leader_job(process_group_id: u32) -> Option<ForegroundJob> {
-    let (pgrp, name, state) = process_pgrp_comm_and_state(process_group_id)?;
-    if pgrp as u32 != process_group_id {
-        return None;
-    }
-
-    let argv = process_allows_remote_memory_read(state, &name, running_inside_wsl())
-        .then(|| process_argv(process_group_id))
-        .flatten();
-    Some(ForegroundJob {
+    let leader = process_group_member(process_group_id, process_group_id)?;
+    foreground_job_from_members(
         process_group_id,
-        processes: vec![ForegroundProcess {
-            pid: process_group_id,
-            name,
-            argv0: None,
-            cmdline: argv.as_ref().map(|parts| parts.join(" ")),
-            argv,
-        }],
-    })
+        [leader],
+        running_inside_wsl(),
+        process_argv,
+    )
 }
 
 pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
@@ -679,7 +670,7 @@ pub fn process_start_token(pid: u32) -> Option<u64> {
 pub fn live_pane_process_group(shell_pid: u32, pid: u32, start_token: u64) -> Option<u32> {
     let stat = process_job_stat(pid)?;
     let shell_session = process_job_stat(shell_pid)?.session;
-    (!matches!(stat.state, 'Z' | 'X')
+    (process_is_alive(stat.state)
         && stat.start_time == start_token
         && stat.session == shell_session
         && stat.pgrp > 0)
@@ -754,8 +745,12 @@ fn process_pgrp_comm_and_state_from_stat(stat: &str) -> Option<(i32, String, cha
     Some((pgrp, comm, state))
 }
 
+fn process_is_alive(state: char) -> bool {
+    !matches!(state, 'Z' | 'X' | 'x')
+}
+
 fn process_state_allows_remote_memory_read(state: char) -> bool {
-    !matches!(state, 'D' | 'Z' | 'X' | 'x')
+    process_is_alive(state) && state != 'D'
 }
 
 fn process_allows_remote_memory_read(state: char, comm: &str, running_inside_wsl: bool) -> bool {
@@ -1591,6 +1586,31 @@ mod tests {
             process_pgrp_comm_and_state_from_stat("123 (name with ) paren) S 1 456 789 0 456"),
             Some((456, "name with ) paren".to_string(), 'S'))
         );
+    }
+
+    #[test]
+    fn only_live_children_keep_the_pane_shell_busy() {
+        for state in ['Z', 'X', 'x', 'D', 'T', 'S'] {
+            let members = vec![
+                ProcGroupMember {
+                    pid: 100,
+                    comm: "fish".into(),
+                    state: 'S',
+                },
+                ProcGroupMember {
+                    pid: 101,
+                    comm: "helper".into(),
+                    state,
+                },
+            ];
+            let job = foreground_job_from_members(100, members, false, |_| None)
+                .expect("the pane shell remains alive");
+            assert_eq!(
+                crate::platform::available_pane_shell_from_job(100, job).is_some(),
+                matches!(state, 'Z' | 'X' | 'x'),
+                "state {state}"
+            );
+        }
     }
 
     #[test]
